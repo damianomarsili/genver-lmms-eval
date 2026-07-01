@@ -24,7 +24,7 @@ except ImportError:
     SamplingParams = None
 
 
-LOGIC_STEP_EDIT_PATTERN = re.compile(r"(?i)^EDIT_STEP\s+(?P<idx>\d+)\s*:\s*(?P<body>.+)$")
+STEP_EDIT_PATTERN = re.compile(r"(?i)^EDIT_STEP\s+(?P<idx>\d+)\s*:\s*(?P<body>.+)$")
 REASON_BLOCK_PATTERN = re.compile(r"(?is)<reason>\s*(?P<body>.*?)\s*</reason>")
 REASON_STEP_LINE_PATTERN = re.compile(r"^\s*(?P<idx>\d+)\.\s*(?P<body>.+?)\s*$")
 
@@ -35,8 +35,7 @@ class GenVerVLLM(lmms):
     GenVer evaluation model.
 
     The loop is:
-    query -> draft <reason>/<answer> -> logic self-verifier feedback -> rewritten <reason>/<answer>.
-    It uses implicit grounding in the model's reasoning and does not run an explicit box verifier.
+    query -> draft <reason>/<answer> -> self-verifier feedback -> rewritten <reason>/<answer>.
     """
 
     def __init__(
@@ -49,10 +48,10 @@ class GenVerVLLM(lmms):
         instruction_mode: str = "box",
         max_image_side: int = 768,
         generation_chunk_max_new_tokens: int = 768,
-        logic_verifier_rounds: int = 1,
-        logic_verifier_max_new_tokens: int = 128,
-        logic_verifier_max_step_edits: int = 2,
-        logic_self_verifier_prompt_path: Optional[str] = None,
+        verifier_rounds: int = 1,
+        verifier_max_new_tokens: int = 128,
+        verifier_max_step_edits: int = 2,
+        verifier_prompt_path: Optional[str] = None,
         generation_greedy: Union[bool, str, int, float] = False,
         generation_temperature: float = 0.7,
         generation_top_p: float = 0.8,
@@ -129,9 +128,9 @@ class GenVerVLLM(lmms):
         self.seed = int(seed)
 
         self.generation_chunk_max_new_tokens = int(generation_chunk_max_new_tokens)
-        self.logic_verifier_rounds = max(0, int(logic_verifier_rounds))
-        self.logic_verifier_max_new_tokens = int(logic_verifier_max_new_tokens)
-        self.logic_verifier_max_step_edits = int(logic_verifier_max_step_edits)
+        self.verifier_rounds = max(0, int(verifier_rounds))
+        self.verifier_max_new_tokens = int(verifier_max_new_tokens)
+        self.verifier_max_step_edits = int(verifier_max_step_edits)
 
         self.generation_greedy = self._coerce_bool(generation_greedy)
         self.generation_temperature = float(generation_temperature)
@@ -141,15 +140,15 @@ class GenVerVLLM(lmms):
         self.generation_presence_penalty = float(generation_presence_penalty)
         self.generation_frequency_penalty = float(generation_frequency_penalty)
 
-        if logic_self_verifier_prompt_path is None:
-            prompt_file = Path(__file__).resolve().parents[3] / "prompts" / "genver_logic_self_verifier.txt"
+        if verifier_prompt_path is None:
+            prompt_file = Path(__file__).resolve().parents[3] / "prompts" / "genver_verifier_instructions.txt"
         else:
-            prompt_file = Path(logic_self_verifier_prompt_path)
+            prompt_file = Path(verifier_prompt_path)
         if not prompt_file.exists():
-            raise FileNotFoundError(f"Logic self-verifier prompt file not found: {prompt_file}")
-        self.logic_self_verifier_template = prompt_file.read_text(encoding="utf-8").strip()
-        if not self.logic_self_verifier_template:
-            raise ValueError(f"Logic self-verifier prompt file is empty: {prompt_file}")
+            raise FileNotFoundError(f"GenVer verifier prompt file not found: {prompt_file}")
+        self.verifier_template = prompt_file.read_text(encoding="utf-8").strip()
+        if not self.verifier_template:
+            raise ValueError(f"GenVer verifier prompt file is empty: {prompt_file}")
 
     @property
     def config(self):
@@ -330,18 +329,18 @@ class GenVerVLLM(lmms):
             "Nothing else."
         )
 
-    def _build_logic_self_verifier_prompt(self, query: str, latest_answer_output: str) -> str:
-        prompt = self.logic_self_verifier_template.format(
+    def _build_verifier_prompt(self, query: str, latest_answer_output: str) -> str:
+        prompt = self.verifier_template.format(
             query=query.strip(),
             answer=str(latest_answer_output or "").strip(),
         )
-        count_instruction = self._logic_feedback_count_instruction()
+        count_instruction = self._feedback_count_instruction()
         if count_instruction:
             return f"{prompt}\n\n{count_instruction}"
         return prompt
 
-    def _logic_feedback_count_instruction(self) -> str:
-        max_step_edits = int(getattr(self, "logic_verifier_max_step_edits", 2))
+    def _feedback_count_instruction(self) -> str:
+        max_step_edits = int(getattr(self, "verifier_max_step_edits", 2))
         if max_step_edits == 2:
             return ""
         if max_step_edits < 0:
@@ -372,9 +371,9 @@ class GenVerVLLM(lmms):
                 step_indices.append(step_idx)
         return step_indices
 
-    def _parse_logic_step_edits_optional(self, text: str, current_answer_output: str) -> tuple[str, bool]:
+    def _parse_step_edits_optional(self, text: str, current_answer_output: str) -> tuple[str, bool]:
         cleaned = str(text or "").replace("<|im_end|>", "").strip()
-        max_step_edits = int(getattr(self, "logic_verifier_max_step_edits", 2))
+        max_step_edits = int(getattr(self, "verifier_max_step_edits", 2))
         if max_step_edits < 0:
             return cleaned, True
 
@@ -399,7 +398,7 @@ class GenVerVLLM(lmms):
                 if not line:
                     continue
 
-            reason_match = LOGIC_STEP_EDIT_PATTERN.match(line)
+            reason_match = STEP_EDIT_PATTERN.match(line)
             if reason_match is None:
                 continue
             try:
@@ -424,14 +423,14 @@ class GenVerVLLM(lmms):
             return "", parse_valid
         return "\n".join(line for line, _ in normalized_lines), True
 
-    def _build_answer_rewrite_prompt(self, query: str, current_answer_output: str, logic_feedback: str) -> str:
+    def _build_answer_rewrite_prompt(self, query: str, current_answer_output: str, verifier_feedback: str) -> str:
         return (
             f"{query.strip()}\n\n"
             f"Current answer draft:\n{str(current_answer_output or '').strip()}\n\n"
             "I have some feedback for you to incorporate. "
             "Please update the <reason> using the feedback, revising the referenced numbered reasoning steps only, "
             "then output a final <answer> that follows from the updated reasoning.\n"
-            f"Feedback:\n{logic_feedback}\n"
+            f"Feedback:\n{verifier_feedback}\n"
             "You MUST update the reasoning to incorporate the feedback. "
             "You MUST keep the <reason> step-indexed with numbered lines (1., 2., 3., ... one step per line). "
             "You MUST then produce the final answer from that updated reasoning. "
@@ -488,39 +487,39 @@ class GenVerVLLM(lmms):
                     max_new_tokens=max(1, self.generation_chunk_max_new_tokens),
                 )
                 generation_metadata: Dict[str, object] = {
-                    "requested_logic_verifier_rounds": int(self.logic_verifier_rounds),
-                    "performed_logic_verifier_rounds": 0,
+                    "requested_verifier_rounds": int(self.verifier_rounds),
+                    "performed_verifier_rounds": 0,
                     "initial_answer_draft": current_answer_output,
-                    "logic_verifier_rounds": [],
+                    "verifier_rounds": [],
                 }
-                logic_round_records = generation_metadata["logic_verifier_rounds"]
-                assert isinstance(logic_round_records, list)
+                verifier_round_records = generation_metadata["verifier_rounds"]
+                assert isinstance(verifier_round_records, list)
 
-                for round_index in range(1, self.logic_verifier_rounds + 1):
+                for round_index in range(1, self.verifier_rounds + 1):
                     round_record: Dict[str, object] = {
                         "round_index": round_index,
                         "answer_before_feedback": current_answer_output,
                     }
-                    logic_prompt = self._build_logic_self_verifier_prompt(context, current_answer_output)
-                    logic_messages = self._build_messages(logic_prompt, visuals)
-                    logic_output, _ = self._generate_once(
-                        logic_messages,
+                    verifier_prompt = self._build_verifier_prompt(context, current_answer_output)
+                    verifier_messages = self._build_messages(verifier_prompt, visuals)
+                    verifier_output, _ = self._generate_once(
+                        verifier_messages,
                         sample_gen_kwargs,
-                        max_new_tokens=max(1, self.logic_verifier_max_new_tokens),
+                        max_new_tokens=max(1, self.verifier_max_new_tokens),
                     )
-                    round_record["self_verifier_feedback_raw"] = logic_output
-                    logic_feedback, logic_parse_valid = self._parse_logic_step_edits_optional(
-                        logic_output, current_answer_output
+                    round_record["self_verifier_feedback_raw"] = verifier_output
+                    verifier_feedback, verifier_parse_valid = self._parse_step_edits_optional(
+                        verifier_output, current_answer_output
                     )
-                    round_record["self_verifier_feedback_parse_valid"] = bool(logic_parse_valid)
-                    round_record["self_verifier_feedback_parsed"] = logic_feedback
+                    round_record["self_verifier_feedback_parse_valid"] = bool(verifier_parse_valid)
+                    round_record["self_verifier_feedback_parsed"] = verifier_feedback
                     fallback_used = False
-                    if (not logic_parse_valid) or (not str(logic_feedback or "").strip()):
-                        logic_feedback = "No valid self-verifier feedback was produced. Re-emit the current answer unchanged."
+                    if (not verifier_parse_valid) or (not str(verifier_feedback or "").strip()):
+                        verifier_feedback = "No valid self-verifier feedback was produced. Re-emit the current answer unchanged."
                         fallback_used = True
                     round_record["self_verifier_feedback_fallback_used"] = fallback_used
 
-                    rewrite_prompt = self._build_answer_rewrite_prompt(context, current_answer_output, logic_feedback)
+                    rewrite_prompt = self._build_answer_rewrite_prompt(context, current_answer_output, verifier_feedback)
                     rewrite_messages = self._build_messages(rewrite_prompt, visuals)
                     current_answer_output, _ = self._generate_once(
                         rewrite_messages,
@@ -529,9 +528,9 @@ class GenVerVLLM(lmms):
                         max_new_tokens=max(1, self.generation_chunk_max_new_tokens),
                     )
                     round_record["answer_after_rewrite"] = current_answer_output
-                    logic_round_records.append(round_record)
+                    verifier_round_records.append(round_record)
 
-                generation_metadata["performed_logic_verifier_rounds"] = len(logic_round_records)
+                generation_metadata["performed_verifier_rounds"] = len(verifier_round_records)
                 generation_metadata["final_answer_output"] = current_answer_output
 
                 res.append(current_answer_output)
@@ -544,3 +543,6 @@ class GenVerVLLM(lmms):
         self.last_generation_metadata = re_ords.get_original(all_generation_metadata)
         pbar.close()
         return res
+
+    def generate_until_multi_round(self, requests: List[Instance]) -> List[str]:
+        return self.generate_until(requests)
